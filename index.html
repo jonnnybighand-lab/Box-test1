@@ -1,0 +1,216 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>BoxScan AI</title>
+<link href="https://fonts.googleapis.com/css2?family=Saira+Stencil+One&family=Atkinson+Hyperlegible:wght@400;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:#eef0ec;--card:#fff;--ink:#172a3a;--kraft:#c59a63;--tape:#0b6e69;--line:#c9cec6}
+@media(prefers-color-scheme:dark){:root{--bg:#121a21;--card:#1d2933;--ink:#edf1ee;--line:#3b4a55}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px 'Atkinson Hyperlegible',system-ui,sans-serif;padding-bottom:80px}
+header{background:var(--kraft);color:#172a3a;padding:10px 14px;position:sticky;top:0;z-index:2}
+h1,.id{font-family:'Saira Stencil One',Impact,sans-serif;font-weight:400;margin:0}
+main{max-width:720px;margin:auto;padding:10px}
+button,input,select,.btn{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:9px 12px;min-height:42px;max-width:100%}
+button.go,.on{background:var(--tape)!important;color:#fff!important}
+.row{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;align-items:center}.row>input{flex:1;min-width:140px}
+#cam{position:relative;background:#000;border-radius:10px;overflow:hidden}
+video{width:100%;display:block;min-height:180px}canvas#ov{position:absolute;inset:0;width:100%;height:100%}
+.card{background:var(--card);border-radius:10px;padding:10px;margin:8px 0}
+.item{display:flex;gap:10px}.item img{width:88px;height:88px;object-fit:cover;border-radius:6px}.item>div{flex:1;min-width:0}
+.item input{width:100%}.tags button{padding:4px 8px;min-height:34px;font-size:14px}
+.box{display:block;width:100%;text-align:left;margin:8px 0;border-left:12px solid var(--kraft)}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:var(--card);padding:8px;gap:6px;z-index:2}nav button{flex:1}
+#print{display:none}
+@media print{body>*:not(#print){display:none!important}body{background:#fff;padding:0}#print{display:block;color:#000;text-align:center}#print svg{max-width:100%}#print img{margin:auto;display:block}}
+</style></head><body>
+<header><h1>BoxScan AI</h1><div id="status" aria-live="polite">Loading…</div></header>
+<main>
+<div class="row"><button class="go" data-a="new">New Auto Box</button><button data-a="voice" id="vbtn">🎙 Hands-free off</button><button data-a="clear" id="clear" hidden>Clear Sample &amp; Start Fresh</button></div>
+<section id="pack">
+ <div id="cam"><video playsinline muted autoplay></video><canvas id="ov"></canvas></div>
+ <div class="row"><button data-a="camera">Start camera</button><button class="go" data-a="scan">Snap item</button><label class="btn">Use photos<input id="file" type="file" accept="image/*" multiple hidden></label><label><input type="checkbox" id="batch"> Batch queue</label></div>
+ <div class="row"><input id="cmd" placeholder='Type an item or a command'><button data-a="run">Add</button></div>
+ <div id="active"></div>
+</section>
+<section id="boxes" hidden></section>
+<section id="find" hidden>
+ <div class="row"><input id="q" type="search" placeholder="Item or box number"><button data-a="vsearch">🎙 Search</button></div>
+ <div class="row"><select id="ft"><option value="">All tags</option></select><select id="fl"></select><select id="sort"><option value="name">Sort by name</option><option value="tag">Sort by tag</option><option value="loc">Sort by location</option><option value="box">Sort by box</option></select></div>
+ <div id="results"></div>
+</section>
+<section id="backup" hidden><div class="row"><button data-a="export">Export JSON</button><label class="btn">Import JSON<input id="imp" type="file" accept=".json" hidden></label></div><p>Importing replaces the current inventory. Undo brings it back.</p></section>
+</main>
+<nav><button data-a="tab" data-v="pack">Pack</button><button data-a="tab" data-v="boxes">Boxes</button><button data-a="tab" data-v="find">Find</button><button data-a="tab" data-v="backup">Backup</button></nav>
+<div id="print"></div>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jsbarcode/3.11.6/JsBarcode.all.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+const $=s=>document.querySelector(s),TAGS=['Keep','Donate','Trash','Fragile'],UNK='Unidentified Item';
+const video=$('video'),esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';'),uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
+let S,model,open=null,tab='pack',history_=[],timer,saving=false,again=false;
+
+/* ---- data ---- */
+function clean(d){
+ if(!d||!Array.isArray(d.boxes)||!Array.isArray(d.items))throw Error('Not a BoxScan backup');
+ const item=i=>({id:String(i.id||uid()).replace(/\W/g,''),box:String(i.box||''),name:String(i.name||UNK),tag:TAGS.includes(i.tag)?i.tag:'Keep',img:/^data:image\//.test(i.img)?i.img:'',demo:!!i.demo});
+ const boxes=d.boxes.filter(b=>/^BOX-\d+$/.test(b.id)).map(b=>({id:b.id,name:String(b.name||''),loc:String(b.loc||''),demo:!!b.demo}));
+ return{boxes,items:d.items.map(item),staged:(d.staged||[]).map(item),active:d.active,last:d.last,rev:d.rev||0,seq:Math.max(0,+d.seq||0,...boxes.map(b=>+b.id.slice(4)))};
+}
+const copy=()=>({...S,boxes:S.boxes.map(b=>({...b})),items:S.items.map(i=>({...i})),staged:S.staged.map(i=>({...i}))});
+function local(dirty){try{localStorage.boxscan=JSON.stringify({dirty,S})}catch(e){}}
+async function save(){
+ local(true);if(saving){again=true;return}saving=true;
+ try{const r=await fetch('/api/state',{method:'PUT',body:JSON.stringify(S)});
+  if(r.ok){S.rev=(await r.json()).rev;local(again)}
+  else if(r.status==409){alert('Another device saved first. Loading its copy; redo your last change.');localStorage.removeItem('boxscan');location.reload()}
+  else throw 0;
+ }catch(e){status('Not saved to server. Retrying.');clearTimeout(timer);timer=setTimeout(save,5000)}
+ saving=false;if(again){again=false;save()}
+}
+function change(fn){history_.push(copy());if(history_.length>20)history_.shift();fn();save();render()}
+const box=id=>S.boxes.find(b=>b.id==id),find=id=>S.items.concat(S.staged).find(i=>i.id==id);
+const label=b=>b.id+(b.name?' '+b.name:''),inBox=id=>S.items.filter(i=>i.box==id);
+
+/* ---- actions ---- */
+function addBox(){const id='BOX-'+String(++S.seq).padStart(3,'0');S.boxes.push({id,name:'',loc:''});S.active=id;return id}
+function newBox(){change(addBox);say(S.active+' created and active')}
+function addItem(name,img=''){
+ change(()=>{const staged=$('#batch').checked;if(!staged&&!box(S.active))addBox();
+  const i={id:uid(),box:staged?'':S.active,name,tag:'Keep',img};(staged?S.staged:S.items).push(i);S.last=i.id});
+ say(($('#batch').checked?'Queued ':'Added ')+name+($('#batch').checked?'':' to '+S.active));
+}
+function undo(){if(!history_.length)return say('Nothing to undo');const seq=S.seq,rev=S.rev;S=history_.pop();S.seq=Math.max(seq,S.seq);S.rev=rev;save();render();say('Undone')}
+function readBox(){const b=box(open||S.active);if(!b)return say('No active box');const n=inBox(b.id);say(`${label(b)}, ${b.loc?'at '+b.loc:'no location'}, ${n.length} items. ${n.map(i=>i.name).join(', ')}`)}
+function printLabel(id){const b=box(id||open||S.active);if(!b)return say('No box to print');
+ const p=$('#print');p.innerHTML=`<h1 style="font-size:48px">${b.id}</h1><h2>${esc(b.name)}</h2><p>${esc(b.loc)}</p><div></div><svg></svg>`;
+ try{new QRCode(p.querySelector('div'),{text:b.id,width:220,height:220});JsBarcode(p.querySelector('svg'),b.id,{format:'CODE128'})}catch(e){return say('Label libraries did not load')}
+ say('Printing label for '+b.id);setTimeout(()=>print(),400)}
+function spokenFind(term){const t=term.toLowerCase().replace(/^(the|my|a) /,''),hit=S.items.filter(i=>i.name.toLowerCase().includes(t)||i.name.toLowerCase().includes(t.replace(/s$/,'')));
+ $('#q').value=t;show('find');
+ say(hit.length?hit.slice(0,5).map(i=>{const b=box(i.box);return`${i.name} is in ${label(b)}, ${b.loc?'at '+b.loc:'location not set'}`}).join('. '):'I could not find '+t)}
+function command(text){
+ const t=text.trim().replace(/[.!?]$/,''),l=t.toLowerCase();let m;
+ if(!t)return;
+ if(l=='new box')newBox();
+ else if(/^(scan|snap)$/.test(l))scan();
+ else if(l=='undo')undo();
+ else if(l=='read box')readBox();
+ else if(l=='print label')printLabel();
+ else if(m=t.match(/^rename box to (.+)/i)){const id=open||S.active;if(!box(id))return say('No active box');change(()=>box(id).name=m[1]);say(id+' renamed to '+m[1])}
+ else if(m=t.match(/^rename last to (.+)/i)){if(!find(S.last))return say('No last item');change(()=>find(S.last).name=m[1]);say('Renamed to '+m[1])}
+ else if(m=t.match(/^(?:find|where is|where are) (.+)/i))spokenFind(m[1]);
+ else if(m=t.match(/^add (.+)/i))addItem(m[1]);
+ else return false;
+ return true;
+}
+
+/* ---- voice ---- */
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;let rec,hands=false,once=null,talking=false,utter;
+const status=t=>$('#status').textContent=t;
+function listen(){if(rec&&(hands||once)&&!talking)try{rec.start()}catch(e){}}
+function say(t){status(t);if(!(hands||once)||!window.speechSynthesis)return;
+ talking=true;rec&&rec.abort();speechSynthesis.cancel();const u=utter=new SpeechSynthesisUtterance(t);
+ u.onend=u.onerror=()=>{if(u==utter){talking=false;setTimeout(listen,250)}};speechSynthesis.speak(u)}
+if(SR){rec=new SR();rec.lang=navigator.language;
+ rec.continuous=true;
+ rec.onresult=e=>{if(talking)return;const r=e.results[e.results.length-1];if(!r.isFinal)return;const t=r[0].transcript.trim();
+  if(once){const f=once;once=null;if(!hands)rec.abort();f(t.replace(/[.]$/,''))}else if(!command(t))status('Heard “'+t+'”. Try “add '+t+'”.')};
+ rec.onerror=e=>{if(/not-allowed|service/.test(e.error)){hands=false;once=null;voiceUI();status('Microphone blocked. Allow it, or open the app in a new tab.')}};
+ rec.onend=()=>setTimeout(listen,250);
+}
+function voiceUI(){$('#vbtn').textContent='🎙 Hands-free '+(hands?'on':'off');$('#vbtn').className=hands?'on':''}
+function dictate(prompt,f){if(!rec)return say('Voice is not supported in this browser');once=f;say(prompt);listen()}
+
+/* ---- camera & AI ---- */
+async function camera(){
+ if(video.srcObject)return true;
+ try{video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});await video.play();live();return true}
+ catch(e){video.srcObject=null;say('Camera unavailable. Use photos, or open in a new tab.');return false}
+}
+async function detect(src){try{return model?(await model.detect(src)).filter(p=>p.class!='person'&&p.score>.55):[]}catch(e){return[]}}
+async function live(){
+ const c=$('#ov'),g=c.getContext('2d');
+ if(video.videoWidth&&tab=='pack'&&!document.hidden){const found=await detect(video);c.width=video.videoWidth;c.height=video.videoHeight;
+  g.lineWidth=4;g.strokeStyle=g.fillStyle='#3ef0c0';g.font='24px sans-serif';
+  found.forEach(p=>{g.strokeRect(...p.bbox);g.fillText(p.class,p.bbox[0]+4,p.bbox[1]+24)})}
+ setTimeout(live,600);
+}
+async function capture(src,w,h){
+ const c=document.createElement('canvas'),k=Math.min(1,320/Math.max(w,h));c.width=w*k;c.height=h*k;c.getContext('2d').drawImage(src,0,0,c.width,c.height);
+ if(window.BarcodeDetector)try{const code=(await new BarcodeDetector().detect(src)).find(x=>box(x.rawValue));if(code){open=code.rawValue;show('boxes');return say('Opened '+open)}}catch(e){}
+ const img=c.toDataURL('image/jpeg',.7),found=await detect(c);
+ addItem(found.sort((a,b)=>b.score-a.score)[0]?.class||UNK,img);
+}
+async function scan(){if(await camera()){if(video.videoWidth)await capture(video,video.videoWidth,video.videoHeight);else say('Camera starting. Scan again.')}}
+
+/* ---- views ---- */
+const boxOptions=sel=>S.boxes.map(b=>`<option value="${b.id}" ${b.id==sel?'selected':''}>${esc(label(b))}</option>`).join('');
+function card(i,where){const b=box(i.box);return`<div class="card item" data-id="${i.id}">${i.img?`<img src="${esc(i.img)}" alt="${esc(i.name)}">`:''}<div>
+<div class="row"><input data-f="name" value="${esc(i.name)}" aria-label="Item name"><button data-a="say" aria-label="Rename by voice">🎙</button></div>
+${where&&b?`<button data-a="open" data-v="${b.id}">${esc(label(b))}, ${esc(b.loc||'no location')}</button>`:''}
+<div class="row tags">${TAGS.map(t=>`<button data-a="tag" data-v="${t}" class="${i.tag==t?'on':''}">${t}</button>`).join('')}</div>
+<div class="row">${b?`<select data-f="box" aria-label="Move to box">${boxOptions(i.box)}</select>`:''}<button data-a="del">Delete</button></div></div></div>`}
+function inspector(b){return`<div class="card" data-box="${b.id}"><h2 class="id">${b.id}</h2>
+<div class="row"><input data-b="name" value="${esc(b.name)}" placeholder="Box name"><input data-b="loc" value="${esc(b.loc)}" placeholder="Location, e.g. Garage Shelf A"></div>
+<div class="row"><button data-a="activate">${S.active==b.id?'Active box ✓':'Set active'}</button><button data-a="read">Read box</button><button data-a="print">Print label</button></div></div>`
++(inBox(b.id).map(i=>card(i)).join('')||'<p>This box is empty. Snap or add an item.</p>')}
+function results(){const q=$('#q').value.toLowerCase(),t=$('#ft').value,l=$('#fl').value,s=$('#sort').value;
+ const loc=i=>box(i.box)?.loc||'',key={name:i=>i.name,tag:i=>i.tag,loc,box:i=>i.box}[s];
+ $('#results').innerHTML=S.items.filter(i=>box(i.box)&&(i.name+' '+label(box(i.box))+' '+loc(i)).toLowerCase().includes(q)&&(!t||i.tag==t)&&(!l||loc(i)==l)).sort((a,b)=>key(a).localeCompare(key(b))).map(i=>card(i,true)).join('')||'<p>No matching items.</p>'}
+function render(){
+ $('#clear').hidden=!S.boxes.concat(S.items).some(x=>x.demo);
+ const a=box(S.active);
+ $('#active').innerHTML=(S.staged.length?`<h3>Batch queue (${S.staged.length})</h3><button class="go" data-a="commit">Add all to ${a?a.id:'a new box'}</button>${S.staged.map(i=>card(i)).join('')}`:'')
+  +(a?`<button class="box" data-a="open" data-v="${a.id}">Packing <span class="id">${a.id}</span> ${esc(a.name)} (${inBox(a.id).length})</button>${inBox(a.id).slice(-3).reverse().map(i=>card(i)).join('')}`:'<p>Tap New Auto Box to start packing.</p>');
+ if(!box(open))open=null;
+ $('#boxes').innerHTML=open?`<button data-a="back">Back to all boxes</button>${inspector(box(open))}`:S.boxes.map(b=>`<button class="box" data-a="open" data-v="${b.id}"><span class="id">${b.id}</span> ${esc(b.name)}<br>${esc(b.loc||'No location')}, ${inBox(b.id).length} items</button>`).join('');
+ const l=$('#fl').value;$('#fl').innerHTML='<option value="">All locations</option>'+[...new Set(S.boxes.map(b=>b.loc).filter(Boolean))].map(x=>`<option ${x==l?'selected':''}>${esc(x)}</option>`).join('');
+ results();
+}
+function show(v){tab=v;['pack','boxes','find','backup'].forEach(x=>$('#'+x).hidden=x!=v);render()}
+
+/* ---- events ---- */
+document.addEventListener('click',e=>{const el=e.target.closest('[data-a]');if(!el||!S)return;const {a,v}=el.dataset,id=el.closest('[data-id]')?.dataset.id;
+ ({new:newBox,scan,camera,read:readBox,print:()=>printLabel(),
+ tab:()=>{open=null;show(v)},open:()=>{open=v;show('boxes')},back:()=>{open=null;render()},
+ activate:()=>change(()=>S.active=open),
+ voice:()=>{if(!rec)return status('Voice commands are not supported in this browser');hands=!hands;voiceUI();if(hands)say('Hands free on');else{once=null;rec.abort();speechSynthesis.cancel();talking=false;status('Hands free off')}},
+ run:()=>{const t=$('#cmd').value.trim();$('#cmd').value='';if(t&&!command(t))addItem(t)},
+ vsearch:()=>dictate('What are you looking for?',t=>spokenFind(t.replace(/^find /i,''))),
+ say:()=>dictate('Say the new name',t=>{if(find(id)){change(()=>find(id).name=t);say('Renamed to '+t)}}),
+ tag:()=>change(()=>find(id).tag=v),
+ del:()=>change(()=>{S.items=S.items.filter(i=>i.id!=id);S.staged=S.staged.filter(i=>i.id!=id)}),
+ commit:()=>{let n=S.staged.length;change(()=>{if(!box(S.active))addBox();S.items.push(...S.staged.map(i=>({...i,box:S.active})));S.staged=[]});say(n+' items added to '+S.active)},
+ clear:()=>{if(confirm('Remove the sample data? Your own items stay.'))change(()=>{S.items=S.items.filter(i=>!i.demo);S.boxes=S.boxes.filter(b=>!b.demo||inBox(b.id).length);S.boxes.forEach(b=>b.demo=false);S.seq=Math.max(0,...S.boxes.map(b=>+b.id.slice(4)));if(!box(S.active))S.active=S.boxes[0]?.id;open=null})},
+ export:()=>{const x=document.createElement('a');x.href=URL.createObjectURL(new Blob([JSON.stringify(S)],{type:'application/json'}));x.download='boxscan-backup.json';x.click()}
+ })[a]?.();
+});
+document.addEventListener('change',async e=>{const el=e.target,{f,b}=el.dataset;
+ if(f){const id=el.closest('[data-id]').dataset.id;change(()=>find(id)[f]=el.value)}
+ else if(b){const id=el.closest('[data-box]').dataset.box;change(()=>box(id)[b]=el.value.trim())}
+ else if(['ft','fl','sort'].includes(el.id))results();
+ else if(el.id=='file'){for(const file of el.files){try{const im=await createImageBitmap(file);await capture(im,im.width,im.height)}catch(x){say('Could not read that photo')}}el.value=''}
+ else if(el.id=='imp'&&el.files[0]){try{const d=clean(JSON.parse(await el.files[0].text()));if(confirm('Replace current inventory?'))change(()=>{S={...d,rev:S.rev,seq:Math.max(d.seq,S.seq)}})}catch(x){alert('That file is not a BoxScan backup.')}el.value=''}
+});
+$('#q').oninput=()=>S&&results();
+$('#cmd').onkeydown=e=>{if(e.key=='Enter')$('[data-a=run]').click()};
+$('#ft').innerHTML+=TAGS.map(t=>`<option>${t}</option>`).join('');
+
+/* ---- start ---- */
+function sample(){
+ const pic=e=>{const c=document.createElement('canvas');c.width=c.height=160;const g=c.getContext('2d');g.fillStyle='#e5d3b3';g.fillRect(0,0,160,160);g.font='90px sans-serif';g.textAlign='center';g.textBaseline='middle';g.fillText(e,80,85);return c.toDataURL('image/jpeg',.8)};
+ const item=(box,name,e,tag)=>({id:uid(),box,name,tag,img:pic(e),demo:true});
+ return{boxes:[{id:'BOX-001',name:'Kitchen',loc:'Garage Shelf A',demo:true},{id:'BOX-002',name:'Books',loc:'Storage Unit',demo:true}],
+ items:[item('BOX-001','Coffee mug','☕','Fragile'),item('BOX-001','Scissors','✂️','Keep'),item('BOX-002','Novels','📚','Donate'),item('BOX-002','Old alarm clock','⏰','Trash')],staged:[],active:'BOX-001',seq:2,rev:0};
+}
+(async()=>{
+ let cache,server;try{cache=JSON.parse(localStorage.boxscan)}catch(e){}
+ try{const r=await fetch('/api/state');if(!r.ok)throw 0;server=await r.json()}catch(e){server=undefined}
+ // unsynced local edits win only if the server has not moved on
+ const useLocal=cache&&(server===undefined||(cache.dirty&&(!server||server.rev==cache.S.rev)));
+ S=clean(useLocal?cache.S:server||sample());
+ if(useLocal||!server)save();
+ render();status('Loading object recognition…');
+ try{model=await cocoSsd.load();status('Ready')}catch(e){status('Recognition unavailable. Snaps save as Unidentified Item.')}
+})();
+</script></body></html>
